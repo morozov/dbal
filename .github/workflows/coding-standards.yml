@@ -8,6 +8,7 @@ on:
       - .github/workflows/coding-standards.yml
       - bin/**
       - composer.*
+      - grammar/**
       - phpcs.xml.dist
       - src/**
       - tests/**
@@ -18,6 +19,7 @@ on:
       - .github/workflows/coding-standards.yml
       - bin/**
       - composer.*
+      - grammar/**
       - phpcs.xml.dist
       - src/**
       - tests/**

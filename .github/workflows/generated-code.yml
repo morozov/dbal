@@ -1,0 +1,60 @@
+name: "Generated Code"
+
+on:
+  pull_request:
+    branches:
+      - "*.x"
+    paths:
+      - ".github/workflows/generated-code.yml"
+      - "composer.*"
+      - "grammar/**"
+      - "src/Platforms/SQLite/Internal/DDL/Keywords.php"
+      - "src/Platforms/SQLite/Internal/DDL/Rule.php"
+      - "src/Platforms/SQLite/Internal/DDL/Tables.php"
+      - "src/Platforms/SQLite/Internal/DDL/TokenType.php"
+  push:
+    branches:
+      - "*.x"
+    paths:
+      - ".github/workflows/generated-code.yml"
+      - "composer.*"
+      - "grammar/**"
+      - "src/Platforms/SQLite/Internal/DDL/Keywords.php"
+      - "src/Platforms/SQLite/Internal/DDL/Rule.php"
+      - "src/Platforms/SQLite/Internal/DDL/Tables.php"
+      - "src/Platforms/SQLite/Internal/DDL/TokenType.php"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  generated-code:
+    name: "Generated Code"
+    runs-on: "ubuntu-26.04"
+
+    steps:
+      - name: "Checkout"
+        uses: "actions/checkout@v7"
+
+      - name: "Install PHP"
+        uses: "shivammathur/setup-php@v2"
+        with:
+          php-version: "8.5"
+          coverage: "none"
+
+      - name: "Install dependencies with Composer"
+        uses: "ramsey/composer-install@v4"
+        with:
+          composer-options: "--ignore-platform-req=php+"
+
+      - name: "Run the grammar tests"
+        run: "vendor/bin/phpunit tests/Grammar"
+
+      - name: "Extract the grammar"
+        run: "php grammar/extract-grammar.php"
+
+      - name: "Check that the committed files are up to date"
+        run: |
+          git add --intent-to-add --all
+          git diff --exit-code

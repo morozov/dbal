@@ -2,6 +2,7 @@ parameters:
     level: 8
     phpVersion: 80402
     paths:
+        - grammar
         - src
         - static-analysis
         - tests
