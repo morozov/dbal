@@ -54,6 +54,9 @@ jobs:
       - name: "Extract the grammar"
         run: "php grammar/extract-grammar.php"
 
+      - name: "Generate the parser"
+        run: "php grammar/generate-parser.php"
+
       - name: "Check that the committed files are up to date"
         run: |
           git add --intent-to-add --all
