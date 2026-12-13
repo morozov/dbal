@@ -7,13 +7,15 @@ namespace Doctrine\DBAL\Platforms\SQLite;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Platforms\Exception\NotSupported;
-use Doctrine\DBAL\Platforms\SQLite\SQLiteMetadataProvider\ForeignKeyConstraintDetails;
+use Doctrine\DBAL\Platforms\SQLite\Internal\DDL\ForeignKeyConstraintDefinition;
+use Doctrine\DBAL\Platforms\SQLite\Internal\DDL\Parser;
+use Doctrine\DBAL\Platforms\SQLite\Internal\DDL\TableColumnDefinition;
+use Doctrine\DBAL\Platforms\SQLite\Internal\DDL\TableDefinition;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\DBAL\Schema\Exception\UnsupportedName;
 use Doctrine\DBAL\Schema\Exception\UnsupportedSchema;
 use Doctrine\DBAL\Schema\ForeignKeyConstraint\MatchType;
-use Doctrine\DBAL\Schema\ForeignKeyConstraint\ReferentialAction;
 use Doctrine\DBAL\Schema\Index\IndexType;
 use Doctrine\DBAL\Schema\Metadata\ForeignKeyConstraintColumnMetadataRow;
 use Doctrine\DBAL\Schema\Metadata\IndexColumnMetadataRow;
@@ -27,31 +29,22 @@ use Doctrine\DBAL\Schema\ObjectOrigin;
 use Doctrine\DBAL\Types\Exception\TypesException;
 use Doctrine\DBAL\Types\Types;
 
-use function array_map;
 use function assert;
 use function count;
 use function implode;
-use function is_string;
-use function preg_match;
-use function preg_match_all;
-use function preg_quote;
-use function preg_replace;
-use function rtrim;
 use function sprintf;
 use function str_contains;
-use function str_ends_with;
 use function str_replace;
-use function str_starts_with;
-use function strcasecmp;
-use function strlen;
 use function strtolower;
-use function substr;
 
 final readonly class SQLiteMetadataProvider implements MetadataProvider
 {
+    private Parser $parser;
+
     /** @internal This class can be instantiated only by a database platform. */
     public function __construct(private Connection $connection, private SQLitePlatform $platform)
     {
+        $this->parser = new Parser();
     }
 
     /** {@inheritDoc} */
@@ -69,29 +62,33 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
     /** {@inheritDoc} */
     public function getAllTableNames(): iterable
     {
-        foreach ($this->getTableNames() as $tableName) {
+        foreach ($this->getTableNames(null) as $tableName) {
             yield new TableMetadataRow(null, $tableName, []);
         }
     }
 
     /**
+     * Returns the names of the tables in order of name, or only the given name if a table has it.
+     *
      * @return iterable<non-empty-string>
      *
      * @throws Exception
      */
-    private function getTableNames(): iterable
+    private function getTableNames(?string $tableName): iterable
     {
+        $params = [];
+
         $sql = sprintf(
             <<<'SQL'
-            SELECT name
-            FROM sqlite_master
-            WHERE type = 'table'
-              AND %s
+            SELECT t.name
+            FROM sqlite_master t
+            WHERE %s
+            ORDER BY t.name
             SQL,
-            $this->buildTableNamePredicate('name'),
+            $this->buildTableQueryPredicate($tableName, $params),
         );
 
-        yield from $this->connection->iterateColumn($sql);
+        yield from $this->connection->iterateColumn($sql, $params);
     }
 
     /** {@inheritDoc} */
@@ -119,59 +116,41 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
      */
     private function getTableColumns(?string $tableName): iterable
     {
-        $params = [];
+        foreach ($this->getTableNames($tableName) as $name) {
+            $definition = $this->getTableDefinition($name);
 
-        $sql = sprintf(
-            <<<'SQL'
-            SELECT t.name,
-                   c.name,
-                   c.type,
-                   c."notnull",
-                   c.dflt_value
-            FROM sqlite_master t
-                     JOIN pragma_table_info(t.name) c
-            WHERE %s
-            ORDER BY t.name,
-                     c.cid
-            SQL,
-            $this->buildTableQueryPredicate($tableName, $params),
-        );
-
-        $rows = $sqlByTableName = [];
-
-        foreach ($this->connection->iterateNumeric($sql, $params) as $row) {
-            [$tableName] = $row;
-            $rows[]      = $row;
-
-            $sqlByTableName[$tableName] ??= $this->getCreateTableSQL($tableName);
-        }
-
-        foreach ($rows as $row) {
-            yield $this->createTableColumn($row, $sqlByTableName);
+            foreach ($definition->getColumnNames() as $columnName) {
+                yield new TableColumnMetadataRow(
+                    null,
+                    $name,
+                    $this->createColumn(
+                        $this->name($name, $columnName),
+                        $definition->getColumn($columnName),
+                    ),
+                );
+            }
         }
     }
 
     /**
-     * @param list<mixed>           $row
-     * @param array<string, string> $sqlByTableName
+     * @param non-empty-string $name
      *
      * @throws TypesException
      */
-    private function createTableColumn(array $row, array $sqlByTableName): TableColumnMetadataRow
+    private function createColumn(string $name, TableColumnDefinition $definition): Column
     {
-        [$tableName, $columnName, $type, $notNull, $defaultExpression] = $row;
-
-        if ($type === '') {
-            $type = 'BLOB';
-        }
-
-        $matchResult = preg_match('/^([A-Z\s]+?)(?:\s*\((\d+)(?:,\s*(\d+))?\))?$/i', $type, $matches);
-        assert($matchResult === 1);
-
         $editor = Column::editor()
-            ->setQuotedName($columnName);
+            ->setQuotedName($name);
 
-        $dbType = strtolower($matches[1]);
+        $declaredType = $definition->getTypeName();
+
+        if ($declaredType === null) {
+            $dbType    = 'blob';
+            $arguments = [];
+        } else {
+            $dbType    = strtolower($declaredType->getName());
+            $arguments = $declaredType->getArguments();
+        }
 
         if (str_contains($dbType, ' unsigned')) {
             $dbType = str_replace(' unsigned', '', $dbType);
@@ -186,106 +165,25 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
             $editor->setFixed(true);
         }
 
-        if (isset($matches[2])) {
-            if (isset($matches[3])) {
-                $editor
-                    ->setPrecision((int) $matches[2])
-                    ->setScale((int) $matches[3]);
-            } else {
-                $editor->setLength((int) $matches[2]);
-            }
+        if (count($arguments) === 2) {
+            $editor
+                ->setPrecision((int) $arguments[0])
+                ->setScale((int) $arguments[1]);
+        } elseif (count($arguments) === 1) {
+            $editor->setLength((int) $arguments[0]);
         }
-
-        if ($defaultExpression !== null) {
-            $editor->setDefaultValue(
-                $this->parseDefaultExpression($defaultExpression),
-            );
-        }
-
-        $tableSQL = $sqlByTableName[$tableName];
 
         $editor
-            ->setAutoincrement(
-                $this->parseColumnAutoIncrementFromSQL($columnName, $tableSQL),
-            )
-            ->setComment(
-                $this->parseColumnCommentFromSQL($columnName, $tableSQL),
-            )
-            ->setNotNull((bool) $notNull);
+            ->setDefaultValue($definition->getDefaultValue())
+            ->setAutoincrement($definition->isAutoincrement())
+            ->setComment($definition->getComment() ?? '')
+            ->setNotNull($definition->isNotNull());
 
         if ($typeName === Types::STRING || $typeName === Types::TEXT) {
-            $editor->setCollation(
-                $this->parseColumnCollationFromSQL($columnName, $tableSQL) ?? 'BINARY',
-            );
+            $editor->setCollation($definition->getCollation());
         }
 
-        return new TableColumnMetadataRow(null, $tableName, $editor->create());
-    }
-
-    private function parseDefaultExpression(string $value): ?string
-    {
-        if ($value === 'NULL') {
-            return null;
-        }
-
-        if (preg_match('/^\'(.*)\'$/s', $value, $matches) === 1) {
-            $value = str_replace("''", "'", $matches[1]);
-        }
-
-        return $value;
-    }
-
-    /** @link https://www.sqlite.org/autoinc.html#the_autoincrement_keyword */
-    private function parseColumnAutoIncrementFromSQL(string $column, string $sql): bool
-    {
-        $pattern = '/' . $this->buildIdentifierPattern($column) . 'INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT/i';
-
-        return preg_match($pattern, $sql) === 1;
-    }
-
-    /** @return ?non-empty-string */
-    private function parseColumnCollationFromSQL(string $column, string $sql): ?string
-    {
-        $pattern = '{' . $this->buildIdentifierPattern($column)
-            . '[^,(]+(?:\([^()]+\)[^,]*)?(?:(?:DEFAULT|CHECK)\s*(?:\(.*?\))?[^,]*)*COLLATE\s+["\']?([^\s,"\')]+)}is';
-
-        if (preg_match($pattern, $sql, $match) !== 1) {
-            return null;
-        }
-
-        assert(strlen($match[1]) > 0);
-
-        return $match[1];
-    }
-
-    private function parseColumnCommentFromSQL(string $column, string $sql): string
-    {
-        $pattern = '{[\s(,]' . $this->buildIdentifierPattern($column) . '(?:\([^)]*?\)|[^,(])*?,?(\s*--[^\n]*\n?)+}i';
-
-        if (preg_match($pattern, $sql, $match) !== 1) {
-            return '';
-        }
-
-        $comment = preg_replace('{^\s*--}m', '', rtrim($match[1], "\n"));
-        assert(is_string($comment));
-
-        return $comment;
-    }
-
-    /**
-     * Returns a regular expression pattern that matches the given unquoted or quoted identifier.
-     */
-    private function buildIdentifierPattern(string $identifier): string
-    {
-        return '(?:' . implode('|', array_map(
-            static function (string $sql): string {
-                    return '\W' . preg_quote($sql, '/') . '\W';
-            },
-            [
-                $identifier,
-                $this->platform->quoteSingleIdentifier($identifier),
-            ],
-        )) . ')';
+        return $editor->create();
     }
 
     /** {@inheritDoc} */
@@ -438,67 +336,23 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
      */
     private function getUniqueConstraintColumns(?string $tableName): iterable
     {
-        $params = [];
+        foreach ($this->getTableNames($tableName) as $name) {
+            $definitions = $this->getTableDefinition($name)->getUniqueConstraints();
 
-        $sql = sprintf(
-            <<<'SQL'
-            SELECT t.name,
-                   i.name,
-                   c.name
-            FROM sqlite_master t
-                     JOIN pragma_index_list(t.name) i
-                     JOIN pragma_index_info(i.name) c
-            WHERE %s
-              AND i.origin = 'u'
-            ORDER BY t.name,
-                     i.seq DESC,
-                     c.seqno
-            SQL,
-            $this->buildTableQueryPredicate($tableName, $params),
-        );
-
-        $currentTableName = null;
-        $currentIndexName = null;
-        $constraintNames  = [];
-        $position         = -1;
-
-        foreach ($this->connection->iterateNumeric($sql, $params) as $row) {
-            if ($row[0] !== $currentTableName) {
-                $currentTableName = $row[0];
-                $constraintNames  = $this->getUniqueConstraintNames($row[0]);
-                $currentIndexName = null;
-                $position         = -1;
+            foreach ($definitions as $id => $definition) {
+                foreach ($definition->getColumns() as $column) {
+                    yield new UniqueConstraintColumnMetadataRow(
+                        schemaName: null,
+                        tableName: $name,
+                        id: $id,
+                        name: $definition->getName(),
+                        columnName: $this->name($name, $column->getName()),
+                        isClustered: false,
+                        origin: ObjectOrigin::DECLARED,
+                    );
+                }
             }
-
-            if ($row[1] !== $currentIndexName) {
-                $currentIndexName = $row[1];
-                $position++;
-            }
-
-            yield new UniqueConstraintColumnMetadataRow(
-                schemaName: null,
-                tableName: $row[0],
-                id: $row[1],
-                name: $constraintNames[$position] ?? null,
-                columnName: $row[2],
-                isClustered: false,
-                origin: ObjectOrigin::DECLARED,
-            );
         }
-    }
-
-    /**
-     * @return list<?non-empty-string>
-     *
-     * @throws Exception
-     */
-    private function getUniqueConstraintNames(string $tableName): array
-    {
-        $sql = $this->getCreateTableSQL($tableName);
-
-        preg_match_all('#(?:CONSTRAINT\s+(\S+)\s+)?UNIQUE\b#i', $sql, $matches);
-
-        return array_map($this->parseOptionallyQuotedName(...), $matches[1]);
     }
 
     /** {@inheritDoc} */
@@ -528,174 +382,91 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
      */
     private function getForeignKeyConstraintColumns(?string $tableName): iterable
     {
-        $params = [];
+        foreach ($this->getTableNames($tableName) as $name) {
+            $definitions = $this->getTableDefinition($name)->getForeignKeyConstraints();
 
-        $sql = sprintf(
-            <<<'SQL'
-            SELECT t.name,
-                   c.id,
-                   c."table",
-                   c.on_update,
-                   c.on_delete,
-                   c."from",
-                   c."to",
-                   c.seq,
-                   (SELECT COUNT(*) FROM pragma_foreign_key_list(t.name) k WHERE k.id = c.id)
-            FROM sqlite_master t
-                     JOIN pragma_foreign_key_list(t.name) c
-            WHERE %s
-            ORDER BY t.name,
-                     c.id DESC,
-                     c.seq
-SQL,
-            $this->buildTableQueryPredicate($tableName, $params),
-        );
+            foreach ($definitions as $id => $definition) {
+                $referencedTableName   = $this->name($name, $definition->getReferencedTableName());
+                $referencedColumnNames = $definition->getReferencedColumnNames();
 
-        return $this->generateForeignKeyConstraintColumns(
-            $this->connection->iterateNumeric($sql, $params),
-        );
-    }
-
-    /**
-     * @param iterable<list<mixed>> $rows
-     *
-     * @return iterable<ForeignKeyConstraintColumnMetadataRow>
-     *
-     * @throws Exception
-     */
-    private function generateForeignKeyConstraintColumns(iterable $rows): iterable
-    {
-        $currentTableName = null;
-        $currentDetails   = [];
-
-        foreach ($rows as $row) {
-            $tableName = $row[0];
-            $id        = $row[1];
-
-            if ($tableName !== $currentTableName) {
-                $currentDetails   = $this->getForeignKeyConstraintDetails($tableName);
-                $currentTableName = $tableName;
-            }
-
-            // SQLite identifies foreign keys in reverse order of appearance in SQL
-            $details = $currentDetails[count($currentDetails) - $id - 1];
-
-            $name = $details->getName();
-
-            if ($row[6] !== null) {
-                $referencedColumnName = $row[6];
-            } else {
-                // inferring a shorthand form for the foreign key constraint,
-                // where the referenced column names are omitted
-                $primaryKeyColumnNames = [];
-
-                foreach ($this->getPrimaryKeyConstraintColumns($row[2]) as $primaryKeyConstraintColumn) {
-                    $primaryKeyColumnNames[] = $primaryKeyConstraintColumn->getColumnName();
+                if ($referencedColumnNames === []) {
+                    $referencedColumnNames = $this->getReferencedPrimaryKeyColumnNames($name, $definition);
                 }
 
-                if (count($primaryKeyColumnNames) !== $row[8]) {
-                    throw UnsupportedSchema::sqliteMissingForeignKeyConstraintReferencedColumns(
-                        $name,
-                        $tableName,
-                        $row[2],
+                foreach ($definition->getReferencingColumnNames() as $position => $referencingColumnName) {
+                    yield new ForeignKeyConstraintColumnMetadataRow(
+                        referencingSchemaName: null,
+                        referencingTableName: $name,
+                        id: $id,
+                        name: $definition->getName(),
+                        referencedSchemaName: null,
+                        referencedTableName: $referencedTableName,
+                        matchType: MatchType::SIMPLE,
+                        onUpdateAction: $definition->getOnUpdateAction(),
+                        onDeleteAction: $definition->getOnDeleteAction(),
+                        isDeferrable: $definition->isDeferrable(),
+                        isDeferred: $definition->isDeferred(),
+                        referencingColumnName: $this->name($name, $referencingColumnName),
+                        referencedColumnName: $this->name($name, $referencedColumnNames[$position]),
                     );
                 }
-
-                $referencedColumnName = $primaryKeyColumnNames[$row[7]];
             }
-
-            yield new ForeignKeyConstraintColumnMetadataRow(
-                referencingSchemaName: null,
-                referencingTableName: $tableName,
-                id: $row[1],
-                name: $name,
-                referencedSchemaName: null,
-                referencedTableName: $row[2],
-                matchType: MatchType::SIMPLE,
-                onUpdateAction: $this->createReferentialAction($row[3]),
-                onDeleteAction: $this->createReferentialAction($row[4]),
-                isDeferrable: $details->isDeferrable(),
-                isDeferred: $details->isDeferred(),
-                referencingColumnName: $row[5],
-                referencedColumnName: $referencedColumnName,
-            );
         }
-    }
-
-    private function createReferentialAction(string $value): ReferentialAction
-    {
-        $action = ReferentialAction::tryFrom($value);
-        assert($action !== null);
-
-        return $action;
     }
 
     /**
-     * @return list<ForeignKeyConstraintDetails>
+     * Returns the names of the primary key columns of the table that a foreign key constraint references without
+     * naming its columns, one for each referencing column.
+     *
+     * @return list<non-empty-string>
      *
      * @throws Exception
+     * @throws UnsupportedSchema If the referenced table has no primary key with one column for each referencing column.
      */
-    private function getForeignKeyConstraintDetails(string $tableName): array
-    {
-        $sql = $this->getCreateTableSQL($tableName);
+    private function getReferencedPrimaryKeyColumnNames(
+        string $tableName,
+        ForeignKeyConstraintDefinition $definition,
+    ): array {
+        $columnNames = [];
 
-        if (
-            preg_match_all(
-                '#
-                    (?:CONSTRAINT\s+(\S+)\s+)?
-                    (?:FOREIGN\s+KEY[^)]+\)\s*)?
-                    REFERENCES\s+\S+\s*(?:\([^)]+\))?
-                    (?:
-                        [^,]*?
-                        (NOT\s+DEFERRABLE|DEFERRABLE)
-                        (?:\s+INITIALLY\s+(DEFERRED|IMMEDIATE))?
-                    )?#isx',
-                $sql,
-                $matches,
-            ) === 0
-        ) {
-            return [];
+        foreach ($this->getPrimaryKeyConstraintColumns($definition->getReferencedTableName()) as $column) {
+            $columnNames[] = $column->getColumnName();
         }
 
-        $names      = $matches[1];
-        $deferrable = $matches[2];
-        $deferred   = $matches[3];
-        $details    = [];
-
-        for ($i = 0, $count = count($matches[0]); $i < $count; $i++) {
-            $details[] = new ForeignKeyConstraintDetails(
-                $this->parseOptionallyQuotedName($names[$i]),
-                strcasecmp($deferrable[$i], 'deferrable') === 0,
-                strcasecmp($deferred[$i], 'deferred') === 0,
+        if (count($columnNames) !== count($definition->getReferencingColumnNames())) {
+            throw UnsupportedSchema::sqliteMissingForeignKeyConstraintReferencedColumns(
+                $definition->getName(),
+                $tableName,
+                $definition->getReferencedTableName(),
             );
         }
 
-        return $details;
+        return $columnNames;
     }
 
-    /** @return ?non-empty-string */
-    private function parseOptionallyQuotedName(string $sql): ?string
+    /**
+     * Returns a name from the definition of a table.
+     *
+     * @return non-empty-string
+     *
+     * @throws UnsupportedSchema If the name is empty.
+     */
+    private function name(string $tableName, string $name): string
     {
-        if ($sql === '') {
-            return null;
+        if ($name === '') {
+            throw UnsupportedSchema::sqliteEmptyName($tableName);
         }
 
-        if (str_starts_with($sql, '"') && str_ends_with($sql, '"')) {
-            $name = str_replace('""', '"', substr($sql, 1, -1));
-            assert(strlen($name) > 0);
-
-            return $name;
-        }
-
-        return $sql;
+        return $name;
     }
 
     /** @throws Exception */
-    private function getCreateTableSQL(string $tableName): string
+    private function getTableDefinition(string $tableName): TableDefinition
     {
-        $sql = $this->connection->fetchOne(
+        $row = $this->connection->fetchNumeric(
             <<<'SQL'
-            SELECT sql
+            SELECT sql,
+                   rootpage
             FROM sqlite_master
             WHERE type = 'table'
               AND name = ?
@@ -703,15 +474,29 @@ SQL,
             [$tableName],
         );
 
-        assert($sql !== false);
+        assert($row !== false);
 
-        return $sql;
+        [$sql, $rootPage] = $row;
+
+        if ($rootPage === null || $rootPage === 0) {
+            throw UnsupportedSchema::sqliteVirtualTable($tableName);
+        }
+
+        $definition = $this->parser->parseCreateTable($sql);
+
+        foreach ($definition->getColumnNames() as $columnName) {
+            if ($definition->getColumn($columnName)->isGenerated()) {
+                throw UnsupportedSchema::sqliteGeneratedColumn($tableName, $columnName);
+            }
+        }
+
+        return $definition;
     }
 
     /** {@inheritDoc} */
     public function getTableOptionsForAllTables(): iterable
     {
-        return $this->getTableOptions($this->getTableNames());
+        return $this->getTableOptions($this->getTableNames(null));
     }
 
     /** {@inheritDoc} */
@@ -736,11 +521,11 @@ SQL,
     private function getTableOptions(iterable $tableNames): iterable
     {
         foreach ($tableNames as $tableName) {
-            $createSQL = $this->getCreateTableSQL($tableName);
+            $definition = $this->getTableDefinition($tableName);
 
             yield new TableMetadataRow(null, $tableName, [
-                'comment' => $this->parseTableCommentFromSQL($tableName, $createSQL),
-                'without_rowid' => $this->parseWithoutRowidFromSQL($createSQL),
+                'comment' => $definition->getComment(),
+                'without_rowid' => $definition->isWithoutRowId(),
             ]);
         }
     }
@@ -763,37 +548,6 @@ SQL,
         }
 
         return implode(' AND ', $conditions);
-    }
-
-    private function parseTableCommentFromSQL(string $table, string $sql): ?string
-    {
-        $pattern = sprintf(
-            <<<'PATTERN'
-            /CREATE\s+TABLE%s
-            ( # Start capture
-               (?:\s*--[^\n]*\n?)+ # Capture anything that starts with whitespaces followed by -- until the end
-                                   # of the line(s)
-            )/ix
-            PATTERN,
-            $this->buildIdentifierPattern($table),
-        );
-
-        if (preg_match($pattern, $sql, $match) !== 1) {
-            return null;
-        }
-
-        $comment = preg_replace('{^\s*--}m', '', rtrim($match[1], "\n"));
-
-        return $comment === '' ? null : $comment;
-    }
-
-    private function parseWithoutRowidFromSQL(string $sql): bool
-    {
-        if (preg_match('/\)[^)]*$/s', $sql, $match) !== 1) {
-            return false;
-        }
-
-        return preg_match('/\bWITHOUT\s+ROWID\b/i', $match[0]) === 1;
     }
 
     /** {@inheritDoc} */

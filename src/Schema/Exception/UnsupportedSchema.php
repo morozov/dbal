@@ -11,6 +11,28 @@ use function sprintf;
 
 final class UnsupportedSchema extends RuntimeException implements SchemaException
 {
+    public static function sqliteVirtualTable(string $tableName): self
+    {
+        return new self(sprintf('Unable to introspect table "%s" because it is a virtual table.', $tableName));
+    }
+
+    public static function sqliteEmptyName(string $tableName): self
+    {
+        return new self(sprintf(
+            'Unable to introspect table "%s" because its definition contains an empty name.',
+            $tableName,
+        ));
+    }
+
+    public static function sqliteGeneratedColumn(string $tableName, string $columnName): self
+    {
+        return new self(sprintf(
+            'Unable to introspect table "%s" because its column "%s" is generated.',
+            $tableName,
+            $columnName,
+        ));
+    }
+
     public static function sqliteMissingForeignKeyConstraintReferencedColumns(
         ?string $constraintName,
         string $referencingTableName,

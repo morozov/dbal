@@ -12,6 +12,7 @@ use Doctrine\DBAL\Schema\ColumnDiff;
 use Doctrine\DBAL\Schema\Exception\UnsupportedSchema;
 use Doctrine\DBAL\Schema\ForeignKeyConstraint;
 use Doctrine\DBAL\Schema\Index;
+use Doctrine\DBAL\Schema\Metadata\MetadataProvider;
 use Doctrine\DBAL\Schema\Name\UnqualifiedName;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\SQLiteSchemaManager;
@@ -29,6 +30,8 @@ use function array_map;
 use function array_shift;
 use function array_values;
 use function assert;
+use function iterator_to_array;
+use function sprintf;
 
 class SQLiteSchemaManagerTest extends SchemaManagerFunctionalTestCase
 {
@@ -1166,6 +1169,22 @@ SQL;
             'baz',
             'BINARY',
         ];
+
+        yield [
+            <<<'DDL'
+            CREATE TABLE test_collation (a TEXT DEFAULT 'x COLLATE NOCASE')
+            DDL,
+            'a',
+            'BINARY',
+        ];
+
+        yield [
+            <<<'DDL'
+            CREATE TABLE test_collation (a TEXT CHECK (a <> 'COLLATE NOCASE'), b TEXT)
+            DDL,
+            'a',
+            'BINARY',
+        ];
     }
 
     #[DataProvider('columnCommentProvider')]
@@ -1450,5 +1469,262 @@ SQL;
             'baz',
             'Column baz comment',
         ];
+    }
+
+    /**
+     * @param list<array{?string, list<string>}> $expected
+     *
+     * @throws Exception
+     */
+    #[DataProvider('uniqueConstraintProvider')]
+    public function testIntrospectUniqueConstraints(string $ddl, array $expected): void
+    {
+        $this->dropTableIfExists('t');
+        $this->connection->executeStatement($ddl);
+
+        $table = $this->schemaManager->introspectTableByUnquotedName('t');
+
+        self::assertSame($expected, array_map(
+            static fn (UniqueConstraint $constraint): array => [
+                $constraint->getObjectName()?->getIdentifier()->getValue(),
+                array_map(
+                    static fn (UnqualifiedName $column): string => $column->getIdentifier()->getValue(),
+                    $constraint->getColumnNames(),
+                ),
+            ],
+            array_values($table->getUniqueConstraints()),
+        ));
+    }
+
+    /** @return iterable<string, array{string, list<array{?string, list<string>}>}> */
+    public static function uniqueConstraintProvider(): iterable
+    {
+        yield 'name with a space' => [
+            'CREATE TABLE t (a INTEGER, CONSTRAINT "u a" UNIQUE (a))',
+            [['u a', ['a']]],
+        ];
+
+        yield 'name in brackets' => [
+            'CREATE TABLE t (a INTEGER, CONSTRAINT [u] UNIQUE (a))',
+            [['u', ['a']]],
+        ];
+
+        yield 'UNIQUE in a string' => [
+            "CREATE TABLE t (a TEXT DEFAULT 'UNIQUE', b INTEGER, CONSTRAINT ub UNIQUE (b))",
+            [['ub', ['b']]],
+        ];
+
+        yield 'constraint that replaces conflicting rows' => [
+            <<<'DDL'
+            CREATE TABLE t (
+                a INTEGER,
+                b INTEGER,
+                CONSTRAINT ua UNIQUE (a),
+                CONSTRAINT ub UNIQUE (b) ON CONFLICT REPLACE
+            )
+            DDL,
+            [['ua', ['a']], ['ub', ['b']]],
+        ];
+
+        yield 'constraint that duplicates an earlier one' => [
+            'CREATE TABLE t (a INTEGER UNIQUE, b INTEGER, CONSTRAINT ua UNIQUE (a), CONSTRAINT ub UNIQUE (b))',
+            [[null, ['a']], ['ub', ['b']]],
+        ];
+    }
+
+    /** @param callable(MetadataProvider): iterable<mixed> $introspect */
+    #[DataProvider('emptyNameIntrospectionProvider')]
+    public function testIntrospectEmptyName(string $sql, callable $introspect): void
+    {
+        $this->dropTableIfExists('t');
+        $this->markConnectionNotReusable();
+        $this->connection->executeStatement($sql);
+
+        $provider = $this->connection->getDatabasePlatform()->createMetadataProvider($this->connection);
+
+        $this->expectException(UnsupportedSchema::class);
+
+        iterator_to_array($introspect($provider));
+    }
+
+    /** @return iterable<string, array{string, callable(MetadataProvider): iterable<mixed>}> */
+    public static function emptyNameIntrospectionProvider(): iterable
+    {
+        yield 'column' => [
+            'CREATE TABLE t ("")',
+            static fn (MetadataProvider $provider): iterable => $provider->getTableColumnsForTable(null, 't'),
+        ];
+
+        yield 'unique constraint column' => [
+            'CREATE TABLE t ("" UNIQUE)',
+            static function (MetadataProvider $provider): iterable {
+                return $provider->getUniqueConstraintColumnsForTable(null, 't');
+            },
+        ];
+
+        yield 'referencing column' => [
+            'CREATE TABLE t ("" REFERENCES p (a))',
+            static function (MetadataProvider $provider): iterable {
+                return $provider->getForeignKeyConstraintColumnsForTable(null, 't');
+            },
+        ];
+
+        yield 'referenced table' => [
+            'CREATE TABLE t (a REFERENCES "" (a))',
+            static function (MetadataProvider $provider): iterable {
+                return $provider->getForeignKeyConstraintColumnsForTable(null, 't');
+            },
+        ];
+
+        yield 'referenced column' => [
+            'CREATE TABLE t (a REFERENCES p (""))',
+            static function (MetadataProvider $provider): iterable {
+                return $provider->getForeignKeyConstraintColumnsForTable(null, 't');
+            },
+        ];
+    }
+
+    public function testIntrospectForeignKeyConstraintNameWithSpace(): void
+    {
+        $this->dropTableIfExists('t');
+        $this->connection->executeStatement(
+            'CREATE TABLE t (a INTEGER, CONSTRAINT "f a" FOREIGN KEY (a) REFERENCES p (id))',
+        );
+
+        $foreignKeys = array_values($this->schemaManager->introspectTableByUnquotedName('t')->getForeignKeys());
+
+        self::assertCount(1, $foreignKeys);
+        self::assertSame('f a', $foreignKeys[0]->getObjectName()?->getIdentifier()->getValue());
+    }
+
+    #[DataProvider('autoincrementProvider')]
+    public function testIntrospectAutoincrement(string $ddl, string $columnName, bool $expected): void
+    {
+        $this->dropTableIfExists('t');
+        $this->connection->executeStatement($ddl);
+
+        $table = $this->schemaManager->introspectTableByUnquotedName('t');
+
+        self::assertSame($expected, $table->getColumn($columnName)->getAutoincrement());
+    }
+
+    /** @return iterable<string, array{string, string, bool}> */
+    public static function autoincrementProvider(): iterable
+    {
+        yield 'named primary key constraint' => [
+            'CREATE TABLE t (a INTEGER CONSTRAINT pk PRIMARY KEY AUTOINCREMENT)',
+            'a',
+            true,
+        ];
+
+        yield 'table constraint' => [
+            'CREATE TABLE t (a INTEGER, PRIMARY KEY (a AUTOINCREMENT))',
+            'a',
+            true,
+        ];
+
+        yield 'AUTOINCREMENT in a string' => [
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT DEFAULT 'b INTEGER PRIMARY KEY AUTOINCREMENT')",
+            'b',
+            false,
+        ];
+    }
+
+    #[DataProvider('declaredTypeProvider')]
+    public function testIntrospectDeclaredType(
+        string $declaration,
+        string $expectedType,
+        ?int $expectedLength,
+        ?int $expectedPrecision,
+        int $expectedScale,
+    ): void {
+        $this->dropTableIfExists('t');
+        $this->connection->executeStatement('CREATE TABLE t (a ' . $declaration . ')');
+
+        $column = $this->schemaManager->introspectTableByUnquotedName('t')->getColumn('a');
+
+        self::assertSame($expectedType, $column->getTypeName());
+        self::assertSame($expectedLength, $column->getLength());
+        self::assertSame($expectedPrecision, $column->getPrecision());
+        self::assertSame($expectedScale, $column->getScale());
+    }
+
+    /** @return iterable<string, array{string, string, ?int, ?int, int}> */
+    public static function declaredTypeProvider(): iterable
+    {
+        yield 'spaces inside parentheses' => ['VARCHAR ( 10 )', Types::STRING, 10, null, 0];
+        yield 'signed argument' => ['VARCHAR(+10)', Types::STRING, 10, null, 0];
+        yield 'spaces around arguments' => ['DECIMAL( 10 , 2 )', Types::DECIMAL, null, 10, 2];
+        yield 'space after a sign' => ['DECIMAL(+ 10, + 2)', Types::DECIMAL, null, 10, 2];
+    }
+
+    #[DataProvider('defaultValueProvider')]
+    public function testIntrospectDefaultValue(string $declaration, ?string $expected): void
+    {
+        $this->dropTableIfExists('t');
+        $this->connection->executeStatement('CREATE TABLE t (a ' . $declaration . ')');
+
+        $column = $this->schemaManager->introspectTableByUnquotedName('t')->getColumn('a');
+
+        self::assertSame($expected, $column->getDefault());
+    }
+
+    /** @return iterable<string, array{string, ?string}> */
+    public static function defaultValueProvider(): iterable
+    {
+        yield 'identifier in double quotes' => ['TEXT DEFAULT "x"', 'x'];
+        yield 'TRUE' => ['BOOLEAN DEFAULT TRUE', '1'];
+        yield 'string after a plus sign' => ["TEXT DEFAULT +'x'", 'x'];
+    }
+
+    /** @throws Exception */
+    #[TestWith(['b'])]
+    #[TestWith(['"1"'])]
+    public function testIntrospectTableWithGeneratedColumn(string $name): void
+    {
+        $this->dropTableIfExists('t');
+        $this->markConnectionNotReusable();
+        $this->connection->executeStatement(
+            sprintf('CREATE TABLE t (a INTEGER, %s INTEGER GENERATED ALWAYS AS (a + 1))', $name),
+        );
+
+        $this->expectException(UnsupportedSchema::class);
+        $this->schemaManager->introspectTableByUnquotedName('t');
+    }
+
+    public function testIntrospectVirtualTable(): void
+    {
+        $this->createVirtualTable();
+
+        $this->expectException(UnsupportedSchema::class);
+        $this->schemaManager->introspectTableByUnquotedName('v');
+    }
+
+    /**
+     * @param non-empty-string $name
+     *
+     * @throws Exception
+     */
+    #[TestWith(['v_data'])]
+    #[TestWith(['v_idx'])]
+    #[TestWith(['v_content'])]
+    #[TestWith(['v_docsize'])]
+    #[TestWith(['v_config'])]
+    public function testIntrospectShadowTableOfVirtualTable(string $name): void
+    {
+        $this->createVirtualTable();
+
+        self::assertNotEmpty($this->schemaManager->introspectTableByUnquotedName($name)->getColumns());
+    }
+
+    /**
+     * Creates the FTS5 virtual table "v".
+     *
+     * @throws Exception
+     */
+    private function createVirtualTable(): void
+    {
+        $this->markConnectionNotReusable();
+        $this->connection->executeStatement('CREATE VIRTUAL TABLE v USING fts5(a)');
     }
 }
