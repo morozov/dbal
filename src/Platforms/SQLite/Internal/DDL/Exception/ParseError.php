@@ -69,11 +69,10 @@ final class ParseError extends LogicException implements PlatformException
         $gutter = str_repeat(' ', strlen((string) $line));
 
         $message = sprintf(
-            "Unable to parse SQL at line %d, column %d:\n\n  %d | %s\n  %s | %s^\n\n%s",
+            "Unable to parse SQL at line %d, column %d:\n\n%s\n  %s | %s^\n\n%s",
             $line,
             $column,
-            $line,
-            $text,
+            sprintf('  %d | %s', $line, $text),
             $gutter,
             $indent,
             $reason,
