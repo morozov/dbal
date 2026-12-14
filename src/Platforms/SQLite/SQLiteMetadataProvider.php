@@ -538,7 +538,9 @@ final readonly class SQLiteMetadataProvider implements MetadataProvider
                    c.on_update,
                    c.on_delete,
                    c."from",
-                   c."to"
+                   c."to",
+                   c.seq,
+                   (SELECT COUNT(*) FROM pragma_foreign_key_list(t.name) k WHERE k.id = c.id)
             FROM sqlite_master t
                      JOIN pragma_foreign_key_list(t.name) c
             WHERE %s
@@ -581,42 +583,42 @@ SQL,
             $name = $details->getName();
 
             if ($row[6] !== null) {
-                $referencedColumnNames = [$row[6]];
+                $referencedColumnName = $row[6];
             } else {
                 // inferring a shorthand form for the foreign key constraint,
                 // where the referenced column names are omitted
-                $referencedColumnNames = [];
+                $primaryKeyColumnNames = [];
 
                 foreach ($this->getPrimaryKeyConstraintColumns($row[2]) as $primaryKeyConstraintColumn) {
-                    $referencedColumnNames[] = $primaryKeyConstraintColumn->getColumnName();
+                    $primaryKeyColumnNames[] = $primaryKeyConstraintColumn->getColumnName();
                 }
 
-                if (count($referencedColumnNames) === 0) {
+                if (count($primaryKeyColumnNames) !== $row[8]) {
                     throw UnsupportedSchema::sqliteMissingForeignKeyConstraintReferencedColumns(
                         $name,
                         $tableName,
                         $row[2],
                     );
                 }
+
+                $referencedColumnName = $primaryKeyColumnNames[$row[7]];
             }
 
-            foreach ($referencedColumnNames as $referencedColumnName) {
-                yield new ForeignKeyConstraintColumnMetadataRow(
-                    referencingSchemaName: null,
-                    referencingTableName: $tableName,
-                    id: $row[1],
-                    name: $name,
-                    referencedSchemaName: null,
-                    referencedTableName: $row[2],
-                    matchType: MatchType::SIMPLE,
-                    onUpdateAction: $this->createReferentialAction($row[3]),
-                    onDeleteAction: $this->createReferentialAction($row[4]),
-                    isDeferrable: $details->isDeferrable(),
-                    isDeferred: $details->isDeferred(),
-                    referencingColumnName: $row[5],
-                    referencedColumnName: $referencedColumnName,
-                );
-            }
+            yield new ForeignKeyConstraintColumnMetadataRow(
+                referencingSchemaName: null,
+                referencingTableName: $tableName,
+                id: $row[1],
+                name: $name,
+                referencedSchemaName: null,
+                referencedTableName: $row[2],
+                matchType: MatchType::SIMPLE,
+                onUpdateAction: $this->createReferentialAction($row[3]),
+                onDeleteAction: $this->createReferentialAction($row[4]),
+                isDeferrable: $details->isDeferrable(),
+                isDeferred: $details->isDeferred(),
+                referencingColumnName: $row[5],
+                referencedColumnName: $referencedColumnName,
+            );
         }
     }
 

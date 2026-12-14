@@ -24,7 +24,8 @@ final class UnsupportedSchema extends RuntimeException implements SchemaExceptio
 
         return new self(sprintf(
             'Unable to introspect foreign key constraint %s on table "%s" because the referenced column names'
-                . ' are omitted, and the referenced table "%s" does not exist or does not have a primary key.',
+                . ' are omitted, and the referenced table "%s" does not have a primary key with as many columns as the'
+                . ' foreign key.',
             $constraintReference,
             $referencingTableName,
             $referencedTableName,

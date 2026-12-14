@@ -9,6 +9,7 @@ use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\DBAL\Schema\ColumnDiff;
+use Doctrine\DBAL\Schema\Exception\UnsupportedSchema;
 use Doctrine\DBAL\Schema\ForeignKeyConstraint;
 use Doctrine\DBAL\Schema\Index;
 use Doctrine\DBAL\Schema\Name\UnqualifiedName;
@@ -703,6 +704,7 @@ SQL;
     {
         $this->dropTableIfExists('artist');
         $this->dropTableIfExists('track');
+        $this->markConnectionNotReusable();
 
         $ddl = <<<'DDL'
         CREATE TABLE artist(
@@ -745,6 +747,74 @@ SQL;
             ],
             $createTableTrackSql,
         );
+    }
+
+    /**
+     * @param list<string> $referencingColumnNames
+     * @param list<string> $referencedColumnNames
+     */
+    #[DataProvider('foreignKeyConstraintColumnProvider')]
+    public function testIntrospectForeignKeyConstraintColumns(
+        string $referencedTableDDL,
+        string $ddl,
+        array $referencingColumnNames,
+        array $referencedColumnNames,
+    ): void {
+        $this->dropTableIfExists('t');
+        $this->dropTableIfExists('p');
+        $this->connection->executeStatement($referencedTableDDL);
+        $this->connection->executeStatement($ddl);
+
+        $foreignKeys = array_values($this->schemaManager->introspectTableByUnquotedName('t')->getForeignKeys());
+
+        self::assertCount(1, $foreignKeys);
+        self::assertSame([$referencingColumnNames, $referencedColumnNames], [
+            array_map(
+                static fn (UnqualifiedName $name): string => $name->getIdentifier()->getValue(),
+                $foreignKeys[0]->getReferencingColumnNames(),
+            ),
+            array_map(
+                static fn (UnqualifiedName $name): string => $name->getIdentifier()->getValue(),
+                $foreignKeys[0]->getReferencedColumnNames(),
+            ),
+        ]);
+    }
+
+    /** @return iterable<string, array{string, string, list<string>, list<string>}> */
+    public static function foreignKeyConstraintColumnProvider(): iterable
+    {
+        yield 'referenced columns' => [
+            'CREATE TABLE p (x INTEGER, y INTEGER, PRIMARY KEY (x, y))',
+            'CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (b, a) REFERENCES p (y, x))',
+            ['b', 'a'],
+            ['y', 'x'],
+        ];
+
+        yield 'referenced columns omitted' => [
+            'CREATE TABLE p (x INTEGER PRIMARY KEY)',
+            'CREATE TABLE t (a INTEGER REFERENCES p)',
+            ['a'],
+            ['x'],
+        ];
+
+        yield 'referenced columns omitted for a primary key on columns' => [
+            'CREATE TABLE p (x INTEGER, y INTEGER, PRIMARY KEY (x, y))',
+            'CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES p)',
+            ['a', 'b'],
+            ['x', 'y'],
+        ];
+    }
+
+    public function testIntrospectForeignKeyConstraintWithFewerColumnsThanReferencedPrimaryKey(): void
+    {
+        $this->dropTableIfExists('t');
+        $this->dropTableIfExists('p');
+        $this->markConnectionNotReusable();
+        $this->connection->executeStatement('CREATE TABLE p (x INTEGER, y INTEGER, PRIMARY KEY (x, y))');
+        $this->connection->executeStatement('CREATE TABLE t (a INTEGER REFERENCES p)');
+
+        $this->expectException(UnsupportedSchema::class);
+        $this->schemaManager->introspectTableByUnquotedName('t');
     }
 
     public function testIntrospectPrimaryKeyAutoincrement(): void
